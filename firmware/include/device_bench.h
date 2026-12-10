@@ -6,6 +6,7 @@
 //   b  the bit test, in the scratch sector only (it erases that sector first), the DAC muted
 //   v  check the scratch sector, as after a power cycle: what b left, and nothing else moved
 //   l  the listen test on or off: one single-bit program every 2 s while you play
+//   k  keep that (looper action 8), c clear the looper (action 4), s the looper's state and Keep that's ring
 // Nothing here writes anywhere but the scratch sector, a sector of the gap nobody claims (the user kit's
 // header is 0x601E0000, the presets 0x601E8000, the plan's map and sessions 0x601E1000-0x601E4000).
 
@@ -41,7 +42,7 @@ __attribute__((noinline)) static uint32_t bench_jedec_id() {
 }
 
 FLASHMEM static void bench_help() {
-  Serial.println("device-bench: h help, i flash ID, g gap survey, b bit test (erases the scratch sector), v verify, l listen test on/off");
+  Serial.println("device-bench: h help, i flash ID, g gap survey, b bit test (erases the scratch sector), v verify, l listen test on/off, k keep that, c clear the looper, s looper state");
 }
 
 FLASHMEM static void bench_id() {
@@ -184,6 +185,13 @@ static void bench_poll() {
       case 'g': bench_gap(); break;
       case 'b': bench_bits(); break;
       case 'v': bench_check(false); break;
+      case 'k': looper_action(8); break;
+      case 'c': looper_action(4); Serial.println("looper cleared"); break;
+      case 's':
+        Serial.printf("looper state %u (0 empty, 1 recording, 2 playing, 3 stopped, 4 counting in), %u events, %lu ms; ring %u events, open voices %04X%s%s\n",
+                      (unsigned)looper_state, (unsigned)loop_event_count, (unsigned long)loop_length_ms, (unsigned)keep_ring_count, (unsigned)keep_ring_open,
+                      keep_ring_frozen ? ", frozen" : "", keep_pending ? ", waiting for a bar line" : "");
+        break;
       case 'l':
         bench_listening = !bench_listening;
         bench_listen_ms = millis();
