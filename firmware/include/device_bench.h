@@ -43,7 +43,7 @@ __attribute__((noinline)) static uint32_t bench_jedec_id() {
 }
 
 FLASHMEM static void bench_help() {
-  Serial.println("device-bench: h help, i flash ID, g gap survey, b bit test (erases the scratch sector), v verify, l listen test on/off, d double tap keeps, k keep that, w keep's silence 2/3/4 s, a after a keep, c clear the looper, s looper state");
+  Serial.println("device-bench: h help, i flash ID, g gap survey, b bit test (erases the scratch sector), v verify, l listen test on/off, d double tap keeps, k keep that, w keep's silence 2/3/4 s, a after a keep, p pickup on/off, c clear the looper, s looper state");
 }
 
 FLASHMEM static void bench_id() {
@@ -196,15 +196,19 @@ static void bench_poll() {
         keep_silence_ms = keep_silence_ms >= 4000 ? 2000 : keep_silence_ms + 1000;
         Serial.printf("keep that: the hands' silence before what's kept is %lu ms\n", (unsigned long)keep_silence_ms);
         break;
+      case 'p':
+        keep_pickup = !keep_pickup;
+        Serial.printf("keep that: a first note up to a beat ahead of a bar line %s\n", keep_pickup ? "is a pickup" : "starts the loop a bar early");
+        break;
       case 'a':
         keep_after = (keep_after + 1) % 3;
         Serial.printf("keep that, after a keep the double tap: %s\n", keep_after == 0 ? "clears the loop" : keep_after == 1 ? "stops the loop, then clears it" : "takes the looper's usual steps");
         break;
       case 'c': looper_action(4); Serial.println("looper cleared"); break;
       case 's':
-        Serial.printf("looper state %u (0 empty, 1 recording, 2 playing, 3 stopped, 4 counting in), %u events, %lu ms; ring %u events, open voices %04X%s%s; silence %lu ms, after a keep %u\n",
+        Serial.printf("looper state %u (0 empty, 1 recording, 2 playing, 3 stopped, 4 counting in), %u events, %lu ms; ring %u events, open voices %04X%s%s; silence %lu ms, after a keep %u, pickup %u\n",
                       (unsigned)looper_state, (unsigned)loop_event_count, (unsigned long)loop_length_ms, (unsigned)keep_ring_count, (unsigned)keep_ring_open,
-                      keep_ring_frozen ? ", frozen" : "", keep_pending ? ", waiting for a bar line" : "", (unsigned long)keep_silence_ms, (unsigned)keep_after);
+                      keep_ring_frozen ? ", frozen" : "", keep_pending ? ", waiting for a bar line" : "", (unsigned long)keep_silence_ms, (unsigned)keep_after, (unsigned)keep_pickup);
         break;
       case 'l':
         bench_listening = !bench_listening;
