@@ -4502,6 +4502,8 @@ FLASHMEM static void looper_keep_finish(uint32_t end) {
   keep_ring_order();
   uint16_t n = keep_ring_count;
   // The start: after the hands' last long silence, within the limit
+  static uint32_t bench_pause_at[8], bench_pause_ms[8]; uint8_t bench_pauses = 0;
+  uint16_t bench_ring_n = keep_ring_count; uint32_t bench_oldest = keep_ring_count ? end - loop_events[0].t : 0;
   int32_t span = keep_limit_ms;
   bool on_beat = looper_on_beat();
   {
@@ -4513,6 +4515,9 @@ FLASHMEM static void looper_keep_finish(uint32_t end) {
       const loop_event &e = loop_events[i];
       if ((int32_t)(e.t - end) >= 0) break;
       bool by_hand = e.cycle == 0;
+      if (by_hand && hands_open == 0 && quiet_known && e.t - quiet_since >= 300) {   // bench: the hands' pauses
+        bench_pause_at[bench_pauses % 8] = end - e.t; bench_pause_ms[bench_pauses % 8] = e.t - quiet_since; bench_pauses++;
+      }
       if (by_hand && hands_open == 0 && quiet_known && e.t - quiet_since >= keep_silence_ms) { start = e.t; found = true; }
       if (e.kind != LOOP_DRUM) {
         bool was = open[e.voice] && hand[e.voice];
@@ -4588,6 +4593,9 @@ FLASHMEM static void looper_keep_finish(uint32_t end) {
   loop_phrase_bars = 0;
   if (on_beat && looper_quantize) loop_quantize_pass(span);
   Serial.printf("keep that: %ld ms kept, %u events, ending %lu ms ago%s\n", (long)span, (unsigned)loop_event_count, (unsigned long)(millis() - end), on_beat ? ", in bars" : "");
+  Serial.printf("keep that (bench): ring %u events, oldest %lu ms before the end; hands' pauses of 300 ms or more (ms before the end: pause):", bench_ring_n, (unsigned long)bench_oldest);
+  for (uint8_t k = bench_pauses > 8 ? bench_pauses - 8 : 0; k < bench_pauses; k++) Serial.printf(" %lu: %lu", (unsigned long)bench_pause_at[k % 8], (unsigned long)bench_pause_ms[k % 8]);
+  Serial.printf("\n");
   looper_state = LOOPER_STOPPED;
   looper_play();
 }
