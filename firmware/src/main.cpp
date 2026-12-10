@@ -13105,6 +13105,12 @@ FLASHMEM void update_mode_update() {
 }
 
 void loop() {
+  // device-bench (not for upstream): say which build this is each time a serial monitor opens the port
+  static bool bench_announced = false;
+  if (Serial.dtr() != bench_announced) {
+    bench_announced = Serial.dtr();
+    if (bench_announced) Serial.printf("device-bench: firmware %d, built %s %s, up %lu ms\n", version_ID, __DATE__, __TIME__, millis());
+  }
   usb_audio_update();
   update_mode_update();
   lock_update();
