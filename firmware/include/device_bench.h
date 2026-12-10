@@ -43,7 +43,7 @@ __attribute__((noinline)) static uint32_t bench_jedec_id() {
 }
 
 FLASHMEM static void bench_help() {
-  Serial.println("device-bench: h help, i flash ID, g gap survey, b bit test (erases the scratch sector), v verify, l listen test on/off, d double tap keeps, k keep that, w keep's silence 2/3/4 s, a after a keep, p pickup on/off, c clear the looper, s looper state");
+  Serial.println("device-bench: h help, i flash ID, g gap survey, b bit test (erases the scratch sector), v verify, l listen test on/off, d double tap keeps, k keep that, w keep's silence 2/3/4 s, a after a keep, p pickup on/off, e list the loop, c clear the looper, s looper state");
 }
 
 FLASHMEM static void bench_id() {
@@ -196,6 +196,16 @@ static void bench_poll() {
         keep_silence_ms = keep_silence_ms >= 4000 ? 2000 : keep_silence_ms + 1000;
         Serial.printf("keep that: the hands' silence before what's kept is %lu ms\n", (unsigned long)keep_silence_ms);
         break;
+      case 'e': {
+        static const char *kinds[] = {"start", "let go", "retune", "drum"};
+        uint16_t n = loop_event_count;
+        Serial.printf("loop: %u events, %lu ms (voice 0-11 harp string, 12-15 chord voice)\n", (unsigned)n, (unsigned long)loop_length_ms);
+        for (uint16_t i = 0; i < n && i < 600; i++) {
+          const loop_event &e = loop_events[i];
+          Serial.printf("  %6lu %-6s v%-2u note %3u vel %3u\n", (unsigned long)e.t, e.kind < 4 ? kinds[e.kind] : "?", (unsigned)e.voice, (unsigned)e.midi_note, (unsigned)e.midi_velocity);
+        }
+        break;
+      }
       case 'p':
         keep_pickup = !keep_pickup;
         Serial.printf("keep that: a first note up to a beat ahead of a bar line %s\n", keep_pickup ? "is a pickup" : "starts the loop a bar early");
