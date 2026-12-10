@@ -7815,6 +7815,7 @@ FLASHMEM static void flash_erase(void *addr, uint32_t len) {
 }
 #include "user_kit.h"   // USER KIT: drum kit 13, the player's own, in the flash below the presets
 #include "progression.h"   // PROGRESSION UPLOAD: a progression for chord memory, over SysEx
+#include "device_bench.h"  // device-bench (not for upstream): flash tests from a serial monitor
 static inline const uint8_t *preset_half(int h) { return (const uint8_t *)(preset_store_base + h * preset_half_size); }
 static inline const uint8_t *preset_slot(const uint8_t *half, int bank, uint16_t parameters) {
   return half + sizeof(preset_store_header) + (uint32_t)bank * parameters * 2;
@@ -13105,12 +13106,7 @@ FLASHMEM void update_mode_update() {
 }
 
 void loop() {
-  // device-bench (not for upstream): say which build this is each time a serial monitor opens the port
-  static bool bench_announced = false;
-  if (Serial.dtr() != bench_announced) {
-    bench_announced = Serial.dtr();
-    if (bench_announced) Serial.printf("device-bench: firmware %d, built %s %s, up %lu ms\n", version_ID, __DATE__, __TIME__, millis());
-  }
+  bench_poll();   // device-bench (not for upstream), include/device_bench.h
   usb_audio_update();
   update_mode_update();
   lock_update();
