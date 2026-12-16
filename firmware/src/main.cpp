@@ -739,19 +739,19 @@ const uint8_t plate_tesseract = 6, plate_torus = 7;
 const uint8_t plate_zipper_24 = 8, plate_arcade_wheel = 9, plate_fretless_wrap = 10, plate_joystick_harp = 11;
 const uint8_t plate_piano_glide = 12, plate_drum_pads = 13, plate_celtic_plait = 14;
 uint8_t harp_plate = plate_stock;
-// The neighbour guard (address 416), for the piano plate (harp plate 2), see neighbour_guard_pass()
-uint8_t neighbour_guard = 5;          // tenths: a key landing under this share of a touching neighbour stays silent; 0 off
-const uint8_t neighbour_guard_promote = 8;   // tenths: a silent key that grows to this share plays
 // The harp's strengths (touch velocity and pressure, koto press, harp drums, the guards) read no more often
 // than this while touched, but always as a zone lands. Under the chip's 4 ms, so a refresh is rarely missed
-// (gaps between its refreshes measured 3.2-4 ms, and a read can wait most of a pass past this); 4 would read
-// slightly less and miss one more often.
+// (no gap between its refreshes measured under 3.2 ms, and a read can wait most of a pass past this); 4 would
+// read slightly less and miss one more often.
 uint8_t strength_read_ms = 0;   // TEST BUILD: a tap of hold steps it 0 (every pass, as before), 3, 4
 
 // TEST BUILD: the rhythm LED shows the strength read: off every pass, dim 3 ms, bright 4 ms
 FLASHMEM void strength_read_led() {
   analogWrite(RYTHM_LED_PIN, strength_read_ms == 0 ? 0 : strength_read_ms == 3 ? 20 : 255);
 }
+// The neighbour guard (address 416), for the piano plate (harp plate 2), see neighbour_guard_pass()
+uint8_t neighbour_guard = 5;          // tenths: a key landing under this share of a touching neighbour stays silent; 0 off
+const uint8_t neighbour_guard_promote = 8;   // tenths: a silent key that grows to this share plays
 const uint16_t neighbour_guard_attack_ms = 30;   // how long after landing a silent key's own attack can let it off
 const int16_t neighbour_guard_attack = 8;        // counts it must grow by beyond its neighbours' growth together
 // The strip guard (address 417): the same on the stock strip (plate_stock) and framed strings (plate_framed_strings), in tenths
@@ -2718,14 +2718,16 @@ FLASHMEM static bool plate_id_rest(uint16_t (&rest)[12]) {
   static elapsedMillis since;
   if (since < 2) return false;
   since = 0;
-  uint16_t now[12];
-  bool touched;
-  harp_sensor.read_rest(now, touched);
   // touched as the harp has it: right after a swap a zone can sit a little under its rest, short of a touch,
   // which read_rest's own test (past the release threshold) took for a finger, and nothing was ever looked at
-  touched = false;
+  bool touched = false;
   for (uint8_t z = 0; z < 12; z++) touched |= harp_array[z].read_value();
+  // before the read: a check comes due every 2 ms all through play, and the read (all 12 zones' values and
+  // rests, about 0.9 ms of the touch bus) would only be thrown away
   if (touched) { count = 0; return false; }
+  uint16_t now[12];
+  bool rest_touched;   // read_rest's own test, not used: see above
+  harp_sensor.read_rest(now, rest_touched);
   for (uint8_t z = 0; z < 12; z++) {
     if (count == 0) { sum[z] = 0; lo[z] = hi[z] = now[z]; }
     sum[z] += now[z];
@@ -10731,7 +10733,7 @@ void handle_harp() {
       held |= (uint16_t)harp_array[i].read_value() << i;
     }
     // The chip has new readings every 4 ms (SFI x ESI; measured on the device, 2026-12-15) and a touched pass
-    // comes round in under 2, so reading every pass read each one twice or more, at about 0.95 ms of the bus a
+    // comes round sooner, so reading every pass read each one more than once, at about 0.95 ms of the bus a
     // time. Read as a zone first reads down, again as it lands (the debounce held, harp_debounce_us on: the
     // pass its velocity is taken in), and otherwise every strength_read_ms.
     static uint16_t down_was = 0, held_was = 0;
@@ -11422,8 +11424,10 @@ void handle_continuous_mode() {
 }
 
 void handle_hold_button() {
+  static bool tapped_outside_rhythm = false;   // TEST BUILD: this press began out of rhythm mode
   uint8_t hold_transition = hold_button.read_transition();
   if (hold_transition == 2) {
+    tapped_outside_rhythm = !rythm_mode;
     if (rythm_mode && rhythm_fill_combo && chord_matrix_array[0].read_value()) {
       acc_fill_request(false);    // the modifier held: a fill, not a tap of the tempo
       modifier_combo_used = true;
@@ -11437,9 +11441,9 @@ void handle_hold_button() {
     Serial.println("Long push, switching rhythm mode");
     if (rythm_mode && rhythm_ending) acc_fill_request(true);   // the ending first (again: off at once)
     else set_rythm_mode(!rythm_mode);
-  } else if (hold_transition == 1 && !rythm_mode) {
-    // TEST BUILD: a tap of hold, let go, steps the strength read through every pass, 3 ms and 4 ms (a long press
-    // still turns rhythm mode on and off, and taps in it set the tempo)
+  } else if (hold_transition == 1 && tapped_outside_rhythm && !rythm_mode) {
+    // TEST BUILD: a tap of hold out of rhythm mode, let go, steps the strength read through every pass, 3 ms and
+    // 4 ms (a long press still turns rhythm mode on and off, and taps in it set the tempo)
     strength_read_ms = strength_read_ms == 0 ? 3 : strength_read_ms == 3 ? 4 : 0;
     strength_read_led();
     Serial.printf("Test build: strength read %s\n", strength_read_ms == 0 ? "every pass" : strength_read_ms == 3 ? "every 3 ms" : "every 4 ms");
