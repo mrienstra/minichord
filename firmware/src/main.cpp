@@ -746,7 +746,12 @@ const uint8_t neighbour_guard_promote = 8;   // tenths: a silent key that grows 
 // than this while touched, but always as a zone lands. Under the chip's 4 ms, so a refresh is rarely missed
 // (gaps between its refreshes measured 3.2-4 ms, and a read can wait most of a pass past this); 4 would read
 // slightly less and miss one more often.
-const uint8_t strength_read_ms = 3;
+uint8_t strength_read_ms = 0;   // TEST BUILD: a tap of hold steps it 0 (every pass, as before), 3, 4
+
+// TEST BUILD: the rhythm LED shows the strength read: off every pass, dim 3 ms, bright 4 ms
+FLASHMEM void strength_read_led() {
+  analogWrite(RYTHM_LED_PIN, strength_read_ms == 0 ? 0 : strength_read_ms == 3 ? 20 : 255);
+}
 const uint16_t neighbour_guard_attack_ms = 30;   // how long after landing a silent key's own attack can let it off
 const int16_t neighbour_guard_attack = 8;        // counts it must grow by beyond its neighbours' growth together
 // The strip guard (address 417): the same on the stock strip (plate_stock) and framed strings (plate_framed_strings), in tenths
@@ -3356,6 +3361,7 @@ void rythm_led_settle() {
   if (rythm_led_lit && millis() - rythm_led_lit_at >= 200) {
     rythm_led_lit = false;
     analogWrite(RYTHM_LED_PIN, 0);
+    if (!rythm_mode) strength_read_led();   // TEST BUILD: a step's flash after rhythm mode ends, the setting back
   }
   interrupts();
 }
@@ -11422,12 +11428,7 @@ void handle_hold_button() {
       acc_fill_request(false);    // the modifier held: a fill, not a tap of the tempo
       modifier_combo_used = true;
     } else if (!rythm_mode) {
-      Serial.println("Switching mode");
-      continuous_chord = !continuous_chord;
-      analogWrite(RYTHM_LED_PIN, 255 * continuous_chord);
-      if (current_line == -1) {
-        trigger_chord = true;
-      }
+      // TEST BUILD: a tap of hold steps the strength read (on its release, below) rather than holding the chord
     } else {
       acc_tap();
     }
@@ -11436,6 +11437,12 @@ void handle_hold_button() {
     Serial.println("Long push, switching rhythm mode");
     if (rythm_mode && rhythm_ending) acc_fill_request(true);   // the ending first (again: off at once)
     else set_rythm_mode(!rythm_mode);
+  } else if (hold_transition == 1 && !rythm_mode) {
+    // TEST BUILD: a tap of hold, let go, steps the strength read through every pass, 3 ms and 4 ms (a long press
+    // still turns rhythm mode on and off, and taps in it set the tempo)
+    strength_read_ms = strength_read_ms == 0 ? 3 : strength_read_ms == 3 ? 4 : 0;
+    strength_read_led();
+    Serial.printf("Test build: strength read %s\n", strength_read_ms == 0 ? "every pass" : strength_read_ms == 3 ? "every 3 ms" : "every 4 ms");
   }
 }
 
@@ -11445,6 +11452,7 @@ FLASHMEM void set_rythm_mode(bool on) {
   rythm_mode = on;
   continuous_chord = false;
   analogWrite(RYTHM_LED_PIN, 255 * continuous_chord);
+  if (!rythm_mode) strength_read_led();   // TEST BUILD
   if (rythm_mode) {
     Serial.println("Starting rhythm timers");
     acc_begin();
