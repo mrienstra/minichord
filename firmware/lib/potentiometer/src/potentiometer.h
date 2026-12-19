@@ -29,6 +29,8 @@ class potentiometer{
   // The setting a turn of the knob moved since the last call, or -1: a turn, not a preset or an editor
   // changing the setting under it
   int take_turned() { int a = turned; turned = -1; return a; }
+  int position() { return potentiometer_smoothed_value; }   // DIAGNOSTIC (tried-crash-report)
+  int main_function() { return main_adress; }   // DIAGNOSTIC (tried-crash-report)
   private:
   int turned=-1;
   uint8_t settling=0;     // passes left after a preset load or a change of pin, in which a move isn't reported as a turn

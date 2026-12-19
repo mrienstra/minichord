@@ -742,6 +742,8 @@ uint8_t harp_plate = plate_stock;
 // The neighbour guard (address 416), for the piano plate (harp plate 2), see neighbour_guard_pass()
 uint8_t neighbour_guard = 5;          // tenths: a key landing under this share of a touching neighbour stays silent; 0 off
 const uint8_t neighbour_guard_promote = 8;   // tenths: a silent key that grows to this share plays
+uint32_t strength_reads = 0, strength_reads_same = 0;   // DIAGNOSTIC (tried-crash-report): since the last report
+uint8_t strength_read_ms = 2;   // DIAGNOSTIC (tried-crash-report): a digit on USB serial sets it (0: every pass, as it was)
 const uint16_t neighbour_guard_attack_ms = 30;   // how long after landing a silent key's own attack can let it off
 const int16_t neighbour_guard_attack = 8;        // counts it must grow by beyond its neighbours' growth together
 // The strip guard (address 417): the same on the stock strip (plate_stock) and framed strings (plate_framed_strings), in tenths
@@ -2582,6 +2584,7 @@ const float plate_id_near = 0.035f;              // pF (rms over the zones): a p
 const uint16_t plate_id_learn_ms = 2000;
 const uint16_t plate_id_check_ms = 3000;
 const uint8_t plate_id_samples = 32;
+bool plate_id_touch_first = true;   // DIAGNOSTIC (tried-crash-report): 'f' on USB serial turns it off, to time the old way
 struct plate_print { bool known; float pf[12]; float near; };   // each zone's capacitance less the plate's mean, pF;
                                                                // how close a reading must be to be this plate
 plate_print plate_prints[harp_plate_count];
@@ -2728,13 +2731,16 @@ FLASHMEM static bool plate_id_rest(uint16_t (&rest)[12]) {
   static elapsedMillis since;
   if (since < 2) return false;
   since = 0;
-  uint16_t now[12];
-  bool touched;
-  harp_sensor.read_rest(now, touched);
   // touched as the harp has it: right after a swap a zone can sit a little under its rest, short of a touch,
   // which read_rest's own test (past the release threshold) took for a finger, and nothing was ever looked at
-  touched = false;
+  bool touched = false;
   for (uint8_t z = 0; z < 12; z++) touched |= harp_array[z].read_value();
+  // before the read: a check comes due every 2 ms all through play, and the read (all 12 zones' values and
+  // rests, about 0.9 ms of the touch bus) would only be thrown away
+  if (touched && plate_id_touch_first) { count = 0; return false; }   // DIAGNOSTIC (tried-crash-report): the toggle
+  uint16_t now[12];
+  bool rest_touched;   // read_rest's own test, not used: see above
+  harp_sensor.read_rest(now, rest_touched);
   if (touched) { count = 0; return false; }
   for (uint8_t z = 0; z < 12; z++) {
     if (count == 0) { sum[z] = 0; lo[z] = hi[z] = now[z]; }
@@ -10757,12 +10763,28 @@ void handle_harp() {
   bool guard = stock && neighbour_guard_active();
   if (!guard) neighbour_guard_settle(stock);
   if (stock && (touch_velocity || touch_pressure || (koto_press && harp_pluck_on_lift) || harp_drums || guard)) {
-    bool any = false;
-    for (int i = 0; i < 12; i++) any |= harp_array[i].read_value() || harp_array[i].read_raw();
-    if (any) {
+    uint16_t down = 0, held = 0;   // read down at all; down as the harp has it, its debounce held
+    for (int i = 0; i < 12; i++) {
+      down |= (uint16_t)(harp_array[i].read_value() || harp_array[i].read_raw()) << i;
+      held |= (uint16_t)harp_array[i].read_value() << i;
+    }
+    // The chip has new readings every 4 ms (SFI x ESI; measured on the device, 2026-12-15) and a touched pass
+    // comes round in under 2, so reading every pass read each one twice or more, at about 0.95 ms of the bus a
+    // time. Read as a zone first reads down, again as it lands (the debounce held, harp_debounce_us on: the
+    // pass its velocity is taken in), and otherwise every strength_read_ms.
+    static uint16_t down_was = 0, held_was = 0;
+    static elapsedMicros since_read;
+    if (down && ((down & ~down_was) || (held & ~held_was) || since_read >= strength_read_ms * 1000u)) {
+      since_read = 0;
+      int16_t was[12];   // DIAGNOSTIC (tried-crash-report): a read the chip hadn't refreshed since
+      memcpy(was, pad_strength, sizeof was);
       harp_sensor.read_strength(pad_strength);
+      strength_reads++;
+      strength_reads_same += !memcmp(was, pad_strength, sizeof was);
       for (int i = 0; i < 12; i++) if (harp_array[i].read_value()) pad_firmest[i] = max(pad_firmest[i], pad_strength[i]);
     }
+    down_was = down;
+    held_was = held;
   }
   // The neighbour guard decides every landing first, so the palm counts only keys that sound; a key it
   // lets off later lands then, for the palm, koto and hammer-on's timing too.
@@ -12016,7 +12038,7 @@ void hover_set_target(int16_t adress) {
 
 void handle_hover(bool alternate) {
   static elapsedMicros since_read;
-  if (since_read < 2000) return;                   // the chip has a new reading each millisecond; every other one is plenty
+  if (since_read < 2000) return;                   // every 2 ms, what hover's smoothing is tuned to (the chip itself has a new reading every 4)
   since_read = 0;
   float reading = harp_sensor.read_proximity();
   if (reading <= 0) return;                        // no proximity channel on this touch chip
@@ -12063,6 +12085,31 @@ void handle_hover(bool alternate) {
   if (!holding) {
     hover_position += (follow - hover_position) * 0.033f;   // 60 ms more, to calm the far end
     if (follow == 0 && hover_position < 0.001f) hover_position = 0;
+  }
+  {   // DIAGNOSTIC (tried-crash-report): hover episodes, from rising off 0 until back at 0
+    static bool on = false, chord = false, touch = false;
+    static uint32_t start = 0, last = 0;
+    static float peak = 0, area = 0, ext = 0;
+    static int8_t dir = 1;
+    static uint16_t turns = 0;
+    const uint32_t now = millis();
+    if (!on && hover_position > 0) { on = true; start = last = now; peak = area = 0; ext = hover_position; dir = 1; turns = 0; chord = touch = false; }
+    if (on) {
+      area += hover_position * (now - last);
+      last = now;
+      peak = fmaxf(peak, hover_position);
+      if (current_line >= 0) chord = true;
+      if (touched) touch = true;
+      // a change of direction: 0.1 back from the furthest point reached this way
+      if (dir > 0) { if (hover_position > ext) ext = hover_position; else if (ext - hover_position > 0.1f) { dir = -1; ext = hover_position; turns++; } }
+      else { if (hover_position < ext) ext = hover_position; else if (hover_position - ext > 0.1f) { dir = 1; ext = hover_position; turns++; } }
+      if (hover_position == 0) {
+        on = false;
+        tried_log(1019, now - start);
+        tried_log(1018, (uint32_t)lroundf(peak * 1000) | (uint32_t)min(turns, (uint16_t)255) << 10 | (uint32_t)chord << 18 | (uint32_t)touch << 19 | (uint32_t)(hover_target & 0x3FF) << 20);
+        tried_log(1017, (uint32_t)lroundf(area));
+      }
+    }
   }
 
   static elapsedMillis since_apply;
@@ -13159,15 +13206,212 @@ FLASHMEM void update_mode_update() {
   _reboot_Teensyduino_();                        // the bootloader's from here: the new firmware starts once it's sent
 }
 
+// DIAGNOSTIC (tried-crash-report): the loop cut into sections by LT_MARK, each section's longest since the last
+// report, and the whole breakdown of the longest pass, to find what a rare long pass spends its time in
+const uint8_t lt_sections = 19;
+static const char *const lt_names[lt_sections] = {"serial diag", "usb audio, update mode, lock (flash)", "MIDI in", "settles, bend", "buttons, chord matrix, drone", "low battery, hold button", "bank and key change", "knobs", "hover", "modifier gestures", "LEDs, rhythm clock", "chord build and trigger", "rhythm acc, chord memory, chords button", "harp, plate detect", "joystick, looper, vocoder, phone", "drums", "samples, glide, tried, lfo", "MPE glide, MIDI out queue", "between passes (yield)"};
+static uint32_t lt_mark[lt_sections];          // micros() at each mark this pass; [0] the pass's start
+static uint32_t lt_max[lt_sections];           // each section's longest
+static uint32_t lt_worst[lt_sections], lt_worst_total = 0, lt_worst_at = 0;   // the longest pass's sections
+static bool lt_worst_touched = false;
+static int8_t lt_worst_line = -1;
+static uint32_t lt_long_at[8], lt_long_len[8];  // passes over 20 ms: when (millis) and how long
+static uint8_t lt_long_count = 0;
+#define LT_MARK(k) (lt_mark[k] = micros())
+// DIAGNOSTIC (tried-crash-report): loop timing since the last report, in µs, kept apart for passes with a harp
+// zone touched and without. A pass runs from one loop() start to the next, so the time between passes counts too.
+struct loop_timing_bucket {
+  uint32_t passes, max, harp_max, plate_max, hover_max;
+  uint64_t sum, harp_sum, plate_sum, hover_sum;
+};
+static loop_timing_bucket loop_timing[2];   // [1]: a zone touched
+static uint32_t loop_timing_start = 0;      // this pass's start; 0: don't count it (a report printed in it)
+static uint32_t loop_timing_since = 0;      // millis() at the last reset
+static uint32_t loop_timing_harp = 0, loop_timing_plate = 0, loop_timing_hover = 0;   // this pass's
+static bool loop_timing_touched = false;    // this pass's
+
+static void loop_timing_reset() {
+  memset(loop_timing, 0, sizeof loop_timing);
+  strength_reads = strength_reads_same = 0;
+  loop_timing_since = millis();
+  loop_timing_start = 0;
+  AudioProcessorUsageMaxReset();
+  AudioMemoryUsageMaxReset();
+  memset(lt_max, 0, sizeof lt_max); lt_worst_total = 0; lt_long_count = 0;
+  AudioDebug dbg;
+  for (AudioStream *p = dbg.firstUpdate(main_reverb); p; p = dbg.nextUpdate(*p)) p->processorUsageMaxReset();
+}
+
+// DIAGNOSTIC (tried-crash-report): each audio object's largest share of a block since the last reset, by address
+// (the build's symbol table names them), the busiest first, then their sum: an upper bound on the total, since
+// each object's worst block needn't be the same block
+static void audio_objects_print() {
+  AudioDebug dbg;
+  static AudioStream *obj[400];
+  uint16_t n = 0, active = 0;
+  uint32_t sum = 0;
+  for (AudioStream *p = dbg.firstUpdate(main_reverb); p && n < 400; p = dbg.nextUpdate(*p)) {
+    obj[n++] = p;
+    sum += p->cpu_cycles_max;
+    active += dbg.isActive(*p);
+  }
+  for (uint16_t i = 1; i < n; i++)   // insertion sort, busiest first
+    for (uint16_t j = i; j > 0 && obj[j]->cpu_cycles_max > obj[j - 1]->cpu_cycles_max; j--) { AudioStream *t = obj[j]; obj[j] = obj[j - 1]; obj[j - 1] = t; }
+  Serial.printf("audio objects over %lu ms: %u (%u active); total now %.2f%%, max %.2f%%; sum of each one's max %.2f%%; blocks max %u of 900\n",
+                millis() - loop_timing_since, n, active, AudioProcessorUsage(), AudioProcessorUsageMax(), CYCLE_COUNTER_APPROX_PERCENT(sum),
+                AudioMemoryUsageMax());
+  for (uint16_t i = 0; i < n && obj[i]->cpu_cycles_max; i++)
+    Serial.printf("  obj 0x%08lx max %.3f%% now %.3f%%%s\n", (uint32_t)obj[i], obj[i]->processorUsageMax(), obj[i]->processorUsage(), dbg.isActive(*obj[i]) ? "" : " (inactive)");
+  Serial.println("-- end of audio objects");
+}
+
+static void loop_timing_pass_ended(uint32_t now) {
+  if (loop_timing_start) {
+    loop_timing_bucket &b = loop_timing[loop_timing_touched];
+    const uint32_t period = now - loop_timing_start;
+    b.passes++;
+    b.sum += period;                   b.max = max(b.max, period);
+    b.harp_sum += loop_timing_harp;    b.harp_max = max(b.harp_max, loop_timing_harp);
+    b.plate_sum += loop_timing_plate;  b.plate_max = max(b.plate_max, loop_timing_plate);
+    b.hover_sum += loop_timing_hover;  b.hover_max = max(b.hover_max, loop_timing_hover);
+    uint32_t seg[lt_sections];
+    for (uint8_t k = 0; k < lt_sections; k++) {
+      const uint32_t end = k + 1 < lt_sections ? lt_mark[k + 1] : now;
+      seg[k] = end - lt_mark[k];
+      lt_max[k] = max(lt_max[k], seg[k]);
+    }
+    if (period > lt_worst_total) {
+      lt_worst_total = period; lt_worst_at = millis(); lt_worst_touched = loop_timing_touched; lt_worst_line = current_line;
+      memcpy(lt_worst, seg, sizeof seg);
+    }
+    if (period > 20000 && lt_long_count < 8) { lt_long_at[lt_long_count] = millis() - loop_timing_since; lt_long_len[lt_long_count++] = period; }
+  }
+  lt_mark[0] = now;
+  loop_timing_start = now ? now : 1;
+}
+
+static void loop_timing_print() {
+  Serial.printf("loop timing over %lu ms (plate check: touch %s; strength read every %d ms), audio CPU max %.1f%%\n",
+                millis() - loop_timing_since, plate_id_touch_first ? "first" : "after the read", strength_read_ms,
+                AudioProcessorUsageMax());
+  Serial.printf("  audio blocks max %u of 900\n", AudioMemoryUsageMax());
+  Serial.printf("  strength reads: %lu, %lu of them the same as the read before\n", strength_reads, strength_reads_same);
+  Serial.printf("  longest pass %lu us, at %lu ms (%s, chord line %d); its sections, and each section's longest:\n", lt_worst_total,
+                lt_worst_at - loop_timing_since, lt_worst_touched ? "touched" : "untouched", lt_worst_line);
+  for (uint8_t k = 0; k < lt_sections; k++) Serial.printf("    %-42s %6lu  %6lu\n", lt_names[k], lt_worst[k], lt_max[k]);
+  Serial.printf("  passes over 20 ms: %u%s", lt_long_count, lt_long_count ? " (ms into the report: length us)" : "");
+  for (uint8_t k = 0; k < lt_long_count; k++) Serial.printf(" %lu:%lu", lt_long_at[k], lt_long_len[k]);
+  Serial.println();
+  for (uint8_t t = 0; t < 2; t++) {
+    const loop_timing_bucket &b = loop_timing[t];
+    const uint32_t n = max(b.passes, (uint32_t)1);
+    Serial.printf("  %s %lu passes: period mean %lu max %lu; harp %lu/%lu, plate id %lu/%lu, hover %lu/%lu (mean/max, us)\n",
+                  t ? "touched:  " : "untouched:", b.passes, (uint32_t)(b.sum / n), b.max, (uint32_t)(b.harp_sum / n), b.harp_max,
+                  (uint32_t)(b.plate_sum / n), b.plate_max, (uint32_t)(b.hover_sum / n), b.hover_max);
+  }
+}
+
+// DIAGNOSTIC (tried-crash-report): how often the touch chip refreshes its readings. Channels 0-3's filtered values
+// (one 8-byte burst, a quarter millisecond), or the proximity channel's (2 bytes), read back to back for 200 ms;
+// the gaps between changes come in multiples of the refresh period. Blocks the loop for the 200 ms.
+static void chip_refresh_probe(bool proximity) {
+  const uint8_t channels = proximity ? 1 : 4;
+  const uint32_t window = 200000;
+  uint32_t changes = 0, reads = 0, last_change = 0, min_gap = 0xFFFFFFFF;
+  uint16_t hist[17] = {0};   // gaps in 0.5 ms bins, the last 8 ms or more
+  uint16_t prev[4] = {0};
+  const uint32_t start = micros();
+  uint32_t now = start;
+  while (now - start < window) {
+    Wire.beginTransmission(0x5A);
+    Wire.write(proximity ? 0x1C : 0x04);   // ELEPROX or ELE0 filtered data, low byte
+    Wire.endTransmission(false);
+    if (Wire.requestFrom(0x5A, channels * 2) != channels * 2) { Serial.println("refresh probe: the chip didn't answer"); return; }
+    uint16_t v[4] = {0};
+    for (uint8_t k = 0; k < channels; k++) { const uint16_t lo = Wire.read(); v[k] = (lo | Wire.read() << 8) & 0x3FF; }
+    now = micros();
+    bool changed = reads && memcmp(v, prev, sizeof v);
+    memcpy(prev, v, sizeof v);
+    reads++;
+    if (!changed) continue;
+    if (changes) {
+      const uint32_t gap = now - last_change;
+      min_gap = min(min_gap, gap);
+      hist[min(gap / 500, (uint32_t)16)]++;
+    }
+    changes++;
+    last_change = now;
+  }
+  Serial.printf("refresh probe (%s): %lu reads in %lu us (%lu us each), %lu changes, shortest gap %lu us\n", proximity ? "proximity" : "channels 0-3", reads,
+                now - start, (now - start) / max(reads, (uint32_t)1), changes, changes > 1 ? min_gap : 0);
+  Serial.print("  gaps by 0.5 ms:");
+  for (uint8_t b = 0; b < 17; b++) if (hist[b]) Serial.printf(" %s%.1f:%u", b == 16 ? ">=" : "", b * 0.5f, hist[b]);
+  Serial.println();
+}
+
 void loop() {
+  loop_timing_pass_ended(micros());
+  if (Serial.available()) {   // DIAGNOSTIC (tried-crash-report): a byte on USB serial prints Teensy's crash report
+    // 't': loop timing alone; 'f': plate detect's touch check before or after its read, timing reset; 'r': the
+    // touch chip's refresh probe ('h': its proximity channel's); 'a': each audio object's CPU, then timing, reset;
+    // a digit: strength_read_ms, timing reset; else everything
+    bool timing = false, toggle = false, probe = false, probe_proximity = false, objects = false, other = false;
+    int digit = -1;   // a line end (a terminal's Enter) asks for nothing
+    while (Serial.available()) {
+      const int c = Serial.read();
+      timing |= c == 't'; toggle |= c == 'f'; probe |= c == 'r'; probe_proximity |= c == 'h'; objects |= c == 'a';
+      if (c >= '0' && c <= '9') digit = c - '0';
+      other |= c != 't' && c != 'f' && c != 'r' && c != 'h' && c != 'a' && !(c >= '0' && c <= '9') && c != '\r' && c != '\n';
+    }
+    if (!timing && !toggle && !probe && !probe_proximity && !objects && digit < 0 && !other) {
+    } else if (objects) {
+      audio_objects_print();
+      loop_timing_print();
+      loop_timing_reset();
+    } else if (digit >= 0) {
+      strength_read_ms = digit;
+      Serial.printf("strength read: on a landing, else every %d ms at most (0: every pass); loop timing reset\n", digit);
+      loop_timing_reset();
+    } else if (probe || probe_proximity) {
+      chip_refresh_probe(probe_proximity);
+    } else if (toggle) {
+      plate_id_touch_first = !plate_id_touch_first;
+      Serial.printf("plate detect: touch checked %s; loop timing reset\n", plate_id_touch_first ? "first" : "after the read");
+      loop_timing_reset();
+    } else if (timing) {
+      loop_timing_print();
+      loop_timing_reset();
+    } else {
+      Serial.printf("firmware %d (tried-crash-report), up %lu ms\n", version_ID, millis());
+      loop_timing_print();
+      loop_timing_reset();
+      Serial.print(CrashReport);
+      Serial.printf("tried_boot at %lu ms; %u logged\n", tried_boot_ms, tried_knob_logged / 2);
+      for (uint16_t k = 0; k + 1 < tried_knob_logged; k += 2) {
+        const uint32_t ms = tried_knob_log[k] >> 10, what = tried_knob_log[k] & 0x3FF, v = tried_knob_log[k + 1];
+        if (what == 1023) Serial.printf("  %lu bank %lu\n", ms, v + 1);
+        else if (what == 1019) Serial.printf("  %lu hover from %lu, %lu ms:", ms, ms - v, v);
+        else if (what == 1018) Serial.printf(" peak %.2f, %lu turns%s%s, setting %lu,", (v & 0x3FF) / 1000.0, v >> 10 & 0xFF, v >> 18 & 1 ? ", chord held" : "", v >> 19 & 1 ? ", strip touched" : "", v >> 20);
+        else if (what == 1017) Serial.printf(" area %lu ms\n", v);
+        else if (what == 1016) Serial.printf("  %lu hover came near (%lu ms after the last)%s%s\n", ms, v >> 2, v & 2 ? ", knob or bank between" : "", v & 1 ? ": COUNTED" : "");
+        else if (what >= 1020) Serial.printf("  %lu   %s knob moved to %lu (function %lu)\n", ms, what == 1020 ? "chord" : what == 1021 ? "harp" : "mod", v & 0xFFFF, v >> 16);
+        else Serial.printf("  %lu setting %lu at %lu\n", ms, what, v);
+      }
+      Serial.println("-- end of report");
+    }
+    if (timing || toggle || probe || probe_proximity || objects || digit >= 0 || other) loop_timing_start = 0;   // this pass printed: not counted
+  }
+  LT_MARK(1);
   usb_audio_update();
   update_mode_update();
   lock_update();
+  LT_MARK(2);
   // Process incoming MIDI messages
   // A chord sent in arrives as several notes at once: take what has come, up to a handful a pass
   for (uint8_t k = 0; k < 16 && usbMIDI.read(); k++) {
     processMIDI();
   }
+  LT_MARK(3);
   midi_in_settle();
   harp_vibrato_settle();
   harp_strings_settle();
@@ -13179,6 +13423,7 @@ void loop() {
     sysex_controler_connected = false;
   }
 
+  LT_MARK(4);
   // Update debouncers
   hold_button.set(digitalRead(HOLD_BUTTON_PIN));
   up_button.set(digitalRead(up_button_pin()));
@@ -13187,6 +13432,7 @@ void loop() {
   chord_matrix.update(chord_matrix_array);
   chord_legato_watch();
   drone_watch();
+  LT_MARK(5);
 
   // Handle low battery indicator
   handle_low_battery();
@@ -13195,6 +13441,7 @@ void loop() {
   handle_hold_button();
 
   // Handle preset changes
+  LT_MARK(6);
   uint8_t up_transition = up_button.read_transition();
   uint8_t down_transition = down_button.read_transition();
   bool up_state = up_button.read_value();
@@ -13208,17 +13455,36 @@ void loop() {
   }
   handle_key_change_mode(up_transition, down_transition, up_state, down_state);
   handle_preset_change(up_transition, down_transition, up_state, down_state);
+  LT_MARK(7);
 
   // Handle potentiometer updates
   bool alternate = knob_layer || (chord_matrix_array[0].read_value() && !modifier_holding);   // on knob layer 1 the alternates, whatever the modifier does
   flag_save_needed |= chord_pot.update_parameter(alternate);
   flag_save_needed |= harp_pot.update_parameter(alternate);
   flag_save_needed |= mod_pot.update_parameter(alternate);
-  tried_knob(chord_pot.take_turned(), alternate);
-  tried_knob(harp_pot.take_turned(), alternate);
-  tried_knob(mod_pot.take_turned(), alternate);
+  {   // DIAGNOSTIC (tried-crash-report): each turn logged with the knob's position
+    potentiometer *pots[3] = {&chord_pot, &harp_pot, &mod_pot};
+    static int moved_from[3] = {-1, -1, -1};
+    for (uint8_t i = 0; i < 3; i++) {
+      potentiometer *p = pots[i];
+      // the knob's own movement, counted or not: 1020 + the knob, the position and its function << 16
+      if (moved_from[i] < 0 || abs(p->position() - moved_from[i]) > 20) {
+        if (false && moved_from[i] >= 0) tried_log(1020 + i, (uint32_t)p->position() | (uint32_t)p->main_function() << 16);
+        moved_from[i] = p->position();
+      }
+      const int t = p->take_turned();
+      if (t > 0) tried_log(t, p->position());
+      tried_knob(t, alternate);
+    }
+  }
+  LT_MARK(8);
   if (knob_midi) send_knob_ccs();
-  handle_hover(alternate);
+  {
+    const uint32_t t = micros();
+    handle_hover(alternate);
+    loop_timing_hover = micros() - t;   // DIAGNOSTIC (tried-crash-report)
+  }
+  LT_MARK(9);
 
   // Two quick taps of the modifier toggle whatever the player has assigned to
   // the gesture. Only when no chord button is down, so it never competes with
@@ -13263,9 +13529,11 @@ void loop() {
     modifier_was_down = modifier_down;
   }
 
+  LT_MARK(10);
   step_led_animation();
   rythm_led_settle();
   rythm_clock_watch();
+  LT_MARK(11);
 
   // Handle continuous mode logic
   if (!continuous_chord && !rythm_mode) {
@@ -13288,6 +13556,7 @@ void loop() {
   } else if (chord_walk_select()) {
     chord_walk_refresh();   // a chord held with nothing pressed (hold, rhythm mode) walks too
   }
+  LT_MARK(12);
   if (rythm_mode) acc_update();   // after the chord is built, so a press is heard with its chord
   chord_memory_update();
 
@@ -13295,19 +13564,33 @@ void loop() {
   handle_chords_button();
 
   // Handle harp functions
-  handle_harp();
-  plate_id_update();
+  LT_MARK(13);
+  {   // DIAGNOSTIC (tried-crash-report): timed
+    const uint32_t t0 = micros();
+    handle_harp();
+    const uint32_t t1 = micros();
+    plate_id_update();
+    loop_timing_harp = t1 - t0;
+    loop_timing_plate = micros() - t1;
+    loop_timing_touched = false;
+    for (uint8_t z = 0; z < 12; z++) loop_timing_touched |= harp_array[z].read_value();
+  }
+  LT_MARK(14);
   handle_joystick();
   looper_update();
   vocoder_update();
   phone_update();
+  LT_MARK(15);
   drums_update();
+  LT_MARK(16);
   samples_update();
   chord_samples_glide();
   tried_update();
   lfo_rates_update();
   // The only point at which this firmware transmits MIDI. Must stay last, and must
   // stay in loop() -- see the MIDI OUTPUT QUEUE comment above.
+  LT_MARK(17);
   mpe_update_glide();
   drain_midi_queue();
+  LT_MARK(18);
 }

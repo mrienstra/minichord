@@ -44,6 +44,16 @@ static bool tried_ready = false;
 static uint8_t tried_cable = 0;         // the cable the last message came on: the reply goes there
 static uint32_t tried_touched = 0;      // millis() of the last press or touch
 static uint32_t tried_polled = 0;
+// DIAGNOSTIC (tried-crash-report): every turn the knobs report, counted or not, and every bank change, in
+// pairs: millis() << 10 | the setting (1023 a bank change), then the knob's position (the bank's number)
+static uint32_t tried_knob_log[1024];
+static uint16_t tried_knob_logged = 0;
+static void tried_log(uint32_t what, uint32_t value) {
+  if (tried_knob_logged + 2 > 1024) return;
+  tried_knob_log[tried_knob_logged++] = millis() << 10 | (what & 0x3FF);
+  tried_knob_log[tried_knob_logged++] = value;
+}
+static uint32_t tried_boot_ms = 0;
 
 FLASHMEM bool wheel_stick_active();
 
@@ -51,11 +61,21 @@ FLASHMEM bool wheel_stick_active();
 // would otherwise inline a small FLASHMEM function into a caller in RAM1, and the copy would take RAM1 there
 #define TRIED_HOOK FLASHMEM __attribute__((noinline))
 
+// DIAGNOSTIC (tried-crash-report): breadcrumbs, kept by a crash for the report after it. 1-2 the flash
+// (A program, B programmed, E erase, F erased; the address, the length), 3 the loop's stage, 4 a chord,
+// 5 a touch, 6 a feature or setting; the time in ms above the stage's four bits
+#define TRIED_CRUMB(n, v) CrashReport.breadcrumb(n, v)
+
 // ---- what the core asks of the Teensy (tried::io_t) ----
 
 FLASHMEM static const uint8_t *tried_flash(uint32_t addr) { return (const uint8_t *)addr; }   // through the cache, purged by every write
-FLASHMEM static void tried_erase(uint32_t addr) { flash_erase((void *)addr, flash_sector); }
-FLASHMEM static void tried_program(uint32_t addr, const uint8_t *data, uint32_t len) { flash_program((void *)addr, data, len); }
+FLASHMEM static void tried_erase(uint32_t addr) { TRIED_CRUMB(1, 0xE0000000 | (addr & 0xFFFFFF)); flash_erase((void *)addr, flash_sector); TRIED_CRUMB(1, 0xF0000000 | (addr & 0xFFFFFF)); }
+FLASHMEM static void tried_program(uint32_t addr, const uint8_t *data, uint32_t len) {
+  TRIED_CRUMB(1, 0xA0000000 | (addr & 0xFFFFFF));
+  TRIED_CRUMB(2, len);
+  flash_program((void *)addr, data, len);
+  TRIED_CRUMB(1, 0xB0000000 | (addr & 0xFFFFFF));
+}
 FLASHMEM static void tried_send(const uint8_t *message, uint32_t len) { usbMIDI.sendSysEx(len, message, true, tried_cable); }   // never send_now(): see USER KIT
 FLASHMEM static bool tried_busy() { return user_kit_busy(); }
 // The core's EEPROM write can erase its emulation's sector (tens of milliseconds, interrupts off) when the
@@ -80,6 +100,7 @@ FLASHMEM __attribute__((noinline)) void tried_boot() {
   const bool paused = eeprom_read_byte((const uint8_t *)tried_eeprom) != 0xFF;
   tried::init(tried_store, &tried_io, tried_base, version_ID, harp_plate, paused, work);
   tried_ready = true;
+  tried_boot_ms = millis();
   Serial.printf("What's been tried: %s%s%s, sessions in sector %d, next slot %d\n", paused ? "paused" : "on",
                 tried_store.map_held ? ", a newer firmware's map (read only)" : "",
                 tried_store.sessions_held ? ", a newer firmware's sessions (read only)" : "", tried_store.sessions, tried_store.next_slot);
@@ -93,7 +114,9 @@ TRIED_HOOK bool tried_message(const byte *data, uint32_t length) {
 }
 
 TRIED_HOOK void tried_feature(uint8_t f) {
+  TRIED_CRUMB(6, 0xF000 | f);
   if (tried_ready) tried::feature(tried_store, f);
+  TRIED_CRUMB(6, 0xF100 | f);
 }
 
 // Hover, each time handle_hover applies (every 10 ms while it has a setting to move): where it is (0 to 1), and
@@ -113,7 +136,10 @@ TRIED_HOOK void tried_hover(float position, bool moves) {
   if (!away || position < tried_hover_near || !moves) return;
   away = false;
   const uint32_t now = millis();
-  if (came && !tried_hover_busy && now - came_at <= tried_hover_pair_ms) tried_feature(tried::F_HOVER);
+  const bool counts = came && !tried_hover_busy && now - came_at <= tried_hover_pair_ms;
+  // DIAGNOSTIC: each time hover comes near: counted, busy, ms since the last time (0: the first)
+  tried_log(1016, (uint32_t)counts | (uint32_t)tried_hover_busy << 1 | (came ? min(now - came_at, (uint32_t)0x3FFFFFFF) : 0) << 2);
+  if (counts) tried_feature(tried::F_HOVER);
   came = true;
   came_at = now;
   tried_hover_busy = false;
@@ -127,8 +153,10 @@ FLASHMEM static void tried_bend_check(int adress) {
 // A setting the player changed with the instrument's own controls: a knob, the double tap
 TRIED_HOOK void tried_setting(uint16_t adress) {
   if (!tried_ready) return;
+  TRIED_CRUMB(6, 0x50000 | adress);
   tried::setting_by_hand(tried_store, adress);
   tried_bend_check(adress);
+  TRIED_CRUMB(6, 0x51000 | adress);
 }
 
 // A knob turned (potentiometer::take_turned, -1 if none did): the setting it moved. The knobs' readings
@@ -171,15 +199,19 @@ TRIED_HOOK void tried_chord() {
   c.temperament = temperament_selection;
   if (!c.combination) return;   // a rollover with the row already let go: the next press says what it is
   if (barry_harris_mode && !alt_chord_layout) tried_feature(tried::F_BARRY_HARRIS);
+  TRIED_CRUMB(4, tried_touched << 4 | 1);
   tried::chord(tried_store, c, tried_touched);
+  TRIED_CRUMB(4, tried_touched << 4 | 2);
 }
 
 // A string plucked by a hand (pluck_string), or a drum pad struck: playing, and the chord pressed strummed
 TRIED_HOOK void tried_touch() {
   if (!tried_ready) return;
   tried_touched = millis();
+  TRIED_CRUMB(5, tried_touched << 4 | 1);
   tried::strum(tried_store, tried_touched);
   tried::tally(tried_store, tried::T_HARP_TOUCH);
+  TRIED_CRUMB(5, tried_touched << 4 | 2);
 }
 
 // A bank change (handle_preset_change, before the next preset loads): what's still noted is written now,
@@ -187,6 +219,7 @@ TRIED_HOOK void tried_touch() {
 TRIED_HOOK void tried_bank_change() {
   tried_hover_busy = true;
   if (!tried_ready) return;
+  tried_log(1023, current_bank_number);
   tried::feature(tried_store, tried::F_BANK_CHANGE);
   if (!tried::pending(tried_store)) return;
   digitalWrite(_MUTE_PIN, LOW);
@@ -211,8 +244,11 @@ FLASHMEM static bool tried_quiet(uint32_t now) {
 TRIED_HOOK void tried_update() {
   if (!tried_ready) return;
   const uint32_t now = millis();
+  TRIED_CRUMB(3, now << 4 | 1);
   if (current_line < 0) tried::let_go(tried_store, now);
+  TRIED_CRUMB(3, now << 4 | 2);
   tried::tick(tried_store, now);
+  TRIED_CRUMB(3, now << 4 | 3);
   if (now - tried_polled >= 250) {
     tried_polled = now;
     if (now - tried_touched < tried::ACTIVE_MS) {   // a mode left on isn't one tried until it's played in
@@ -229,5 +265,7 @@ TRIED_HOOK void tried_update() {
       tried::plate_fitted(s, harp_plate);
     }
   }
+  TRIED_CRUMB(3, now << 4 | 4);
   if (tried::pending(tried_store) && tried_quiet(now)) tried::flush_page(tried_store);
+  TRIED_CRUMB(3, now << 4 | 5);
 }
